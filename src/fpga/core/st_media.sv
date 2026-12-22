@@ -86,12 +86,14 @@ module st_media #(
 );
 
 // Slot ids, kept in sync with data.json
-localparam [15:0] SLOT_TOS   = 16'd0;
-localparam [15:0] SLOT_FDD_A = 16'd1;
-localparam [15:0] SLOT_FDD_B = 16'd2;
-localparam [15:0] SLOT_HDD_0 = 16'd3;
-localparam [15:0] SLOT_HDD_1 = 16'd4;
-localparam [15:0] SLOT_CART  = 16'd5;
+localparam [15:0] SLOT_TOS    = 16'd0;
+localparam [15:0] SLOT_FDD_A  = 16'd1;
+localparam [15:0] SLOT_FDD_B  = 16'd2;
+localparam [15:0] SLOT_HDD_0  = 16'd3;
+localparam [15:0] SLOT_HDD_1  = 16'd4;
+localparam [15:0] SLOT_CART   = 16'd5;
+localparam [15:0] SLOT_TOS102 = 16'd6;
+localparam [15:0] SLOT_TOS104 = 16'd7;
 
 localparam [31:0] RBUF_ADDR = 32'h1000_0000;
 // clocks between ROM words: MiSTery takes one per 16-clock bus slot; 2x margin
@@ -149,7 +151,10 @@ reg        boot_ready_74;       // datatable has been scanned
 reg [31:0] size_74[2];
 reg  [1:0] mount_t_74;          // toggles when a new image is available
 reg        tos_t_74;            // toggles when a new TOS (or cartridge) is picked from the menu
+reg        tos_manual_t_74;     // toggles when user manually picks slot 0 TOS
 reg [31:0] cart_size_74;        // bytes, 0 = no cartridge
+reg [31:0] tos102_size_74;      // bytes, 0 = no optional tos102.img
+reg [31:0] tos104_size_74;      // bytes, 0 = no optional tos104.img
 
 // Datatable layout: two words per slot, {id} then {size}.
 // mf_datatable registers address and output: q is valid 2 clocks after the address.
@@ -179,6 +184,8 @@ always @(posedge clk_74a) begin
 				if (dt_id == SLOT_HDD_0) hd_size0 <= datatable_q;
 				if (dt_id == SLOT_HDD_1) hd_size1 <= datatable_q;
 				if (dt_id == SLOT_CART)  cart_size_74 <= datatable_q;
+				if (dt_id == SLOT_TOS102) tos102_size_74 <= datatable_q;
+				if (dt_id == SLOT_TOS104) tos104_size_74 <= datatable_q;
 				dt_idx <= dt_idx + 6'd1;
 				if (dt_idx == 6'd31) begin
 					dt_scanning <= 1'b0;
@@ -191,12 +198,14 @@ always @(posedge clk_74a) begin
 
 	// a disk or TOS picked from the Pocket menu while running
 	if (dataslot_update) begin
-		if (dataslot_update_id == SLOT_TOS && boot_ready_74) tos_t_74 <= ~tos_t_74;
+		if (dataslot_update_id == SLOT_TOS && boot_ready_74) begin tos_t_74 <= ~tos_t_74; tos_manual_t_74 <= ~tos_manual_t_74; end
 		if (dataslot_update_id == SLOT_FDD_A) begin size_74[0] <= dataslot_update_size; mount_t_74[0] <= ~mount_t_74[0]; end
 		if (dataslot_update_id == SLOT_FDD_B) begin size_74[1] <= dataslot_update_size; mount_t_74[1] <= ~mount_t_74[1]; end
 		if (dataslot_update_id == SLOT_HDD_0) hd_size0 <= dataslot_update_size;
 		if (dataslot_update_id == SLOT_HDD_1) hd_size1 <= dataslot_update_size;
 		if (dataslot_update_id == SLOT_CART)  begin cart_size_74 <= dataslot_update_size; if (boot_ready_74) tos_t_74 <= ~tos_t_74; end
+		if (dataslot_update_id == SLOT_TOS102) begin tos102_size_74 <= dataslot_update_size; if (boot_ready_74) tos_t_74 <= ~tos_t_74; end
+		if (dataslot_update_id == SLOT_TOS104) begin tos104_size_74 <= dataslot_update_size; if (boot_ready_74) tos_t_74 <= ~tos_t_74; end
 	end
 end
 
@@ -262,15 +271,16 @@ end
 /* ------------------------------------------------------------------------ */
 
 reg [2:0] ack_t_s, boot_s;
-reg [2:0] mount_s0, mount_s1, tos_s;
-reg       tos_seen, tos_pending;
+reg [2:0] mount_s0, mount_s1, tos_s, tos_man_s;
+reg       tos_seen, tos_man_seen, tos_pending;
 reg       warm_pending;
 always @(posedge clk_32) begin
-	ack_t_s  <= {ack_t_s[1:0], ack_t_74};
-	boot_s   <= {boot_s[1:0], boot_ready_74};
-	mount_s0 <= {mount_s0[1:0], mount_t_74[0]};
-	mount_s1 <= {mount_s1[1:0], mount_t_74[1]};
-	tos_s    <= {tos_s[1:0], tos_t_74};
+	ack_t_s   <= {ack_t_s[1:0], ack_t_74};
+	boot_s    <= {boot_s[1:0], boot_ready_74};
+	mount_s0  <= {mount_s0[1:0], mount_t_74[0]};
+	mount_s1  <= {mount_s1[1:0], mount_t_74[1]};
+	tos_s     <= {tos_s[1:0], tos_t_74};
+	tos_man_s <= {tos_man_s[1:0], tos_manual_t_74};
 end
 wire req_busy = req_t != ack_t_s[2];
 
@@ -322,11 +332,17 @@ reg        md_mount_b_pend;
 reg  [3:0] md_b_idx;
 reg        md_magic_ok;
 reg  [7:0] md_num;
+reg  [1:0] md_tos_pref;
+reg  [1:0] tos_sel;        // 0 = SLOT_TOS, 1 = SLOT_TOS102, 2 = SLOT_TOS104
+reg  [1:0] tos_loaded;     // last TOS slot actually loaded
+reg        boot_probing;   // 1 = probing Floppy A POCKETMD header before boot TOS load
 reg [31:0] md_tmp;
 reg [21:0] eject_cnt;
 reg        md_next_pend;
 reg        md_prev_pend;
 wire [3:0] md_ent_idx = 4'(byte_idx[7:3] - 5'd2);
+wire [1:0] eff_tos_sel = (md_tos_pref == 2'd1 && tos102_size_74 != 32'd0) ? 2'd1 :
+                         (md_tos_pref == 2'd2 && tos104_size_74 != 32'd0) ? 2'd2 : 2'd0;
 
 // FPGA power-up values; the request/ack toggles must start equal
 initial begin
@@ -339,8 +355,12 @@ initial begin
 	dt_scanning = 1'b0;
 	mount_t_74 = 2'b00;
 	tos_t_74 = 1'b0;
+	tos_manual_t_74 = 1'b0;
 	cart_size_74 = 32'd0;
+	tos102_size_74 = 32'd0;
+	tos104_size_74 = 32'd0;
 	tos_seen = 1'b0;
+	tos_man_seen = 1'b0;
 	tos_pending = 1'b0;
 	warm_pending = 1'b0;
 	mount_seen = 2'b00;
@@ -365,6 +385,10 @@ initial begin
 	md_b_idx = 4'd0;
 	md_next_pend = 1'b0;
 	md_prev_pend = 1'b0;
+	md_tos_pref = 2'd0;
+	tos_sel = 2'd0;
+	tos_loaded = 2'd0;
+	boot_probing = 1'b0;
 end
 
 assign load_cart = loading_cart;
@@ -412,6 +436,7 @@ always @(posedge clk_32) begin
 	if (mount_s0[2] != mount_seen[0]) begin mount_seen[0] <= mount_s0[2]; mount_pending[0] <= 1'b1; end
 	if (mount_s1[2] != mount_seen[1]) begin mount_seen[1] <= mount_s1[2]; mount_pending[1] <= 1'b1; end
 	if (tos_s[2] != tos_seen) begin tos_seen <= tos_s[2]; tos_pending <= 1'b1; end
+	if (tos_man_s[2] != tos_man_seen) begin tos_man_seen <= tos_man_s[2]; tos_sel <= 2'd0; end
 	if (md_next_req && md_active) md_next_pend <= 1'b1;
 	if (md_prev_req && md_active) md_prev_pend <= 1'b1;
 	// while TOS is loading the ST is in reset anyway: a restart then would just load twice
@@ -424,15 +449,28 @@ always @(posedge clk_32) begin
 		warm_pending <= 1'b0;   // the boot clears low RAM anyway
 		data_download <= 1'b0;
 		if (boot_s[2]) begin
-			pct_reset <= 1'b1;
-			loading_cart <= 1'b0;
-			cart_skip <= 3'd0;
-			tos_chunk <= 6'd0;
-			tos_chunks <= 7'd1; // refined once the header is parsed
-			data_download <= 1'b1;
-			word_idx <= 13'd0;
-			pace <= 6'd0;
-			state <= S_CLEAR;
+			// Probe Floppy A POCKETMD header before loading TOS so per-game tos_pref takes effect on boot
+			if (mount_pending[0] && size_a > 32'd512 && !req_busy) begin
+				mount_pending[0] <= 1'b0;
+				boot_probing     <= 1'b1;
+				req_write        <= 1'b0;
+				req_slot         <= SLOT_FDD_A;
+				req_offset       <= 32'd0;
+				req_length       <= 32'd512;
+				req_bridgeaddr   <= RBUF_ADDR;
+				req_t            <= ~req_t;
+				state            <= S_MD_WAIT;
+			end else if (!req_busy) begin
+				pct_reset <= 1'b1;
+				loading_cart <= 1'b0;
+				cart_skip <= 3'd0;
+				tos_chunk <= 6'd0;
+				tos_chunks <= 7'd1; // refined once the header is parsed
+				data_download <= 1'b1;
+				word_idx <= 13'd0;
+				pace <= 6'd0;
+				state <= S_CLEAR;
+			end
 		end
 	end
 
@@ -474,7 +512,9 @@ always @(posedge clk_32) begin
 	// ---------------- TOS: 16 KB chunks into ST ROM space ----------------
 	S_TOS_REQ: if (!req_busy) begin
 		req_write      <= 1'b0;
-		req_slot       <= loading_cart ? SLOT_CART : SLOT_TOS;
+		req_slot       <= loading_cart ? SLOT_CART :
+		                  (tos_sel == 2'd1 ? SLOT_TOS102 : tos_sel == 2'd2 ? SLOT_TOS104 : SLOT_TOS);
+		if (!loading_cart && tos_chunk == 6'd0) tos_loaded <= tos_sel;
 		req_offset     <= {12'd0, tos_chunk, 14'd0} + {29'd0, cart_skip};
 		req_length     <= 32'd16384;
 		req_bridgeaddr <= RBUF_ADDR;
@@ -662,7 +702,14 @@ always @(posedge clk_32) begin
 		if (mount_cnt == 4'd1) img_mounted[mount_drive] <= 1'b1;
 		if (mount_cnt == 4'd8) begin
 			img_mounted <= 2'b00;
-			state <= S_IDLE;
+			if (boot_probing) begin
+				boot_probing <= 1'b0;
+				state <= S_BOOT;
+			end else begin
+				if (tos_done && !mount_drive && tos_sel != tos_loaded)
+					tos_pending <= 1'b1;
+				state <= S_IDLE;
+			end
 		end
 	end
 
@@ -671,12 +718,14 @@ always @(posedge clk_32) begin
 		phase       <= 2'd0;
 		md_magic_ok <= 1'b1;
 		md_num      <= 8'd0;
+		md_tos_pref <= 2'd0;
 		md_tmp      <= 32'd0;
 		state       <= S_MD_PARSE;
 	end
 
 	// Parse POCKETMD header (bytes 0..143) from rbuf:
-	// [0..7]="POCKETMD", [8]=num_disks (2..16), [16+8*k..+3]=offset LE, [+4..+7]=size LE
+	// [0..7]="POCKETMD", [8]=num_disks (1..16), [9]=tos_pref (0=default, 1=TOS 1.02, 2=TOS 1.04),
+	// [16+8*k..+3]=offset LE, [+4..+7]=size LE
 	S_MD_PARSE: begin
 		phase <= phase + 2'd1;
 		if (phase == 2'd0) rbuf_raddr <= {5'd0, byte_idx};
@@ -692,6 +741,7 @@ always @(posedge clk_32) begin
 				9'd6: if (rbuf_q != 8'h4D) md_magic_ok <= 1'b0; // 'M'
 				9'd7: if (rbuf_q != 8'h44) md_magic_ok <= 1'b0; // 'D'
 				9'd8: md_num <= rbuf_q;
+				9'd9: md_tos_pref <= rbuf_q[1:0];
 				default: if (byte_idx >= 9'd16 && byte_idx < 9'd144) begin
 					case (byte_idx[1:0])
 						2'd0: md_tmp[7:0]   <= rbuf_q;
@@ -705,16 +755,17 @@ always @(posedge clk_32) begin
 				end
 			endcase
 			if (byte_idx == 9'd143) begin
-				if (md_magic_ok && md_num >= 8'd2 && md_num <= 8'd16) begin
-					md_active   <= 1'b1;
+				if (md_magic_ok && md_num >= 8'd1 && md_num <= 8'd16) begin
+					md_active   <= (md_num >= 8'd2);
 					md_count    <= md_num[4:0];
 					md_idx      <= 4'd0;
 					md_base_a   <= md_off[0];
 					img_size    <= md_sz[0];
+					tos_sel     <= eff_tos_sel;
 					mount_drive <= 1'b0;
 					mount_cnt   <= 4'd0;
-					// Auto-mount Disk 2 in Floppy B when Floppy B is empty
-					if (size_b == 32'd0) begin
+					// Auto-mount Disk 2 in Floppy B when multi-disk and Floppy B is empty
+					if (md_num >= 8'd2 && size_b == 32'd0) begin
 						md_auto_b       <= 1'b1;
 						md_b_idx        <= 4'd1;
 						md_mount_b_pend <= 1'b1;
@@ -728,6 +779,7 @@ always @(posedge clk_32) begin
 					md_idx      <= 4'd0;
 					md_base_a   <= 32'd0;
 					md_auto_b   <= 1'b0;
+					tos_sel     <= 2'd0;
 					img_size    <= size_a;
 					mount_drive <= 1'b0;
 					mount_cnt   <= 4'd0;

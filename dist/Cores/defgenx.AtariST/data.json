@@ -80,6 +80,36 @@
           "bin"
         ],
         "size_maximum": "0x20004"
+      },
+      {
+        "name": "TOS 1.02",
+        "id": 6,
+        "required": false,
+        "parameters": "0x001",
+        "deferload": true,
+        "filename": "tos102.img",
+        "extensions": [
+          "img",
+          "rom",
+          "bin",
+          "tos"
+        ],
+        "size_maximum": "0x40000"
+      },
+      {
+        "name": "TOS 1.04",
+        "id": 7,
+        "required": false,
+        "parameters": "0x001",
+        "deferload": true,
+        "filename": "tos104.img",
+        "extensions": [
+          "img",
+          "rom",
+          "bin",
+          "tos"
+        ],
+        "size_maximum": "0x40000"
       }
     ]
   }
