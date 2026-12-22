@@ -184,6 +184,14 @@
         ]
       },
       {
+        "name": "Next Disk (Multi-Disk)",
+        "id": 18,
+        "type": "action",
+        "enabled": true,
+        "address": "0x80000044",
+        "value": 1
+      },
+      {
         "name": "Borders",
         "id": 9,
         "type": "list",
@@ -209,15 +217,15 @@
         "enabled": true,
         "persist": true,
         "address": "0x80000020",
-        "defaultval": 1,
+        "defaultval": 0,
         "options": [
-          {
-            "value": 1,
-            "name": "Mouse"
-          },
           {
             "value": 0,
             "name": "Joystick"
+          },
+          {
+            "value": 1,
+            "name": "Mouse"
           },
           {
             "value": 2,
@@ -276,25 +284,6 @@
           {
             "value": 2,
             "name": "Serial (RS-232)"
-          }
-        ]
-      },
-      {
-        "name": "Cubase Dongle",
-        "id": 16,
-        "type": "list",
-        "enabled": true,
-        "persist": true,
-        "address": "0x8000003C",
-        "defaultval": 0,
-        "options": [
-          {
-            "value": 0,
-            "name": "Off"
-          },
-          {
-            "value": 1,
-            "name": "On"
           }
         ]
       },

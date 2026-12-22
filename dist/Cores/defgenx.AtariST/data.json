@@ -26,7 +26,7 @@
         "extensions": [
           "st"
         ],
-        "size_maximum": "0x2D0000"
+        "size_maximum": "0x2000000"
       },
       {
         "name": "Floppy B",
@@ -37,7 +37,7 @@
         "extensions": [
           "st"
         ],
-        "size_maximum": "0x2D0000"
+        "size_maximum": "0x2000000"
       },
       {
         "name": "Hard Disk 0",

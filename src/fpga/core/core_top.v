@@ -518,12 +518,13 @@ reg        cfg_blitter  = 1'b0;
 reg        cfg_stereo   = 1'b0;
 reg  [1:0] cfg_wp       = 2'b11; // write protect A/B
 reg        cfg_borders  = 1'b1;
-reg  [1:0] cfg_padmode  = 2'd1;  // 0 joystick, 1 mouse, 2 keys
+reg  [1:0] cfg_padmode  = 2'd0;  // 0 joystick (default), 1 mouse, 2 keys
 reg  [1:0] cfg_mouse_spd = 2'd1; // 0 slow, 1 normal, 2 fast (D-pad mouse)
 reg        cfg_stepad_t = 1'b0;  // toggles on "STE Joypad Ports"
 reg  [1:0] cfg_linkmode = 2'd0;  // link port: 0 off, 1 MIDI, 2 serial (RS-232 at 3.3 V)
 reg        cfg_cubase   = 1'b0;  // Cubase 2/3 dongle on the cartridge port
 reg        cfg_fastfdc  = 1'b1;  // fast floppy (on by default)
+reg        cfg_nextdisk_t = 1'b0; // toggles on "Next Disk" menu action
 
 always @(posedge clk_74a) begin
 	if (bridge_wr && bridge_addr[31:8] == 24'h800000) begin
@@ -542,10 +543,11 @@ always @(posedge clk_74a) begin
 		8'h38: cfg_linkmode  <= bridge_wr_data[1:0];
 		8'h3C: cfg_cubase    <= bridge_wr_data[0];
 		8'h40: cfg_fastfdc   <= bridge_wr_data[0];
+		8'h44: cfg_nextdisk_t <= ~cfg_nextdisk_t;
 		8'h28: cfg_cold_t   <= ~cfg_cold_t;
 		8'h2C: begin   // Reset All Settings: defaults, then a cold restart
 			cfg_model <= 3'd0; cfg_mem <= 3'd1; cfg_mono <= 1'b0; cfg_blitter <= 1'b0;
-			cfg_stereo <= 1'b0; cfg_wp <= 2'b11; cfg_borders <= 1'b1; cfg_padmode <= 2'd1;
+			cfg_stereo <= 1'b0; cfg_wp <= 2'b11; cfg_borders <= 1'b1; cfg_padmode <= 2'd0;
 			cfg_mouse_spd <= 2'd1; cfg_linkmode <= 2'd0; cfg_cubase <= 1'b0; cfg_fastfdc <= 1'b1; cfg_cold_t <= ~cfg_cold_t;
 		end
 		default: ;
@@ -570,15 +572,15 @@ end
 
 // quasi-static settings, synchronised as a bundle; unpacked by the mirror-image
 // concatenation below, so keep the two lists identical
-wire       fastfdc_32, cubase_32, stepad_t_32, cold_t_32, reset_t_32, mono_32, blitter_32, stereo_32, borders_32;
+wire       nextdisk_t_32, fastfdc_32, cubase_32, stepad_t_32, cold_t_32, reset_t_32, mono_32, blitter_32, stereo_32, borders_32;
 wire [1:0] linkmode_32, mouse_spd_32, wp_32, padmode_32;
 wire [2:0] model_sel_32, mem_32;
-localparam CFG_W = 23;
+localparam CFG_W = 24;
 wire [CFG_W-1:0] cfg_s;
 synch_3 #(.WIDTH(CFG_W)) s_cfg(
-	{cfg_fastfdc, cfg_cubase, cfg_linkmode, cfg_stepad_t, cfg_mouse_spd, cfg_cold_t, cfg_reset_t, cfg_model, cfg_mem, cfg_mono, cfg_blitter, cfg_stereo, cfg_wp, cfg_borders, cfg_padmode},
+	{cfg_nextdisk_t, cfg_fastfdc, cfg_cubase, cfg_linkmode, cfg_stepad_t, cfg_mouse_spd, cfg_cold_t, cfg_reset_t, cfg_model, cfg_mem, cfg_mono, cfg_blitter, cfg_stereo, cfg_wp, cfg_borders, cfg_padmode},
 	cfg_s, clk_32);
-assign {fastfdc_32, cubase_32, linkmode_32, stepad_t_32, mouse_spd_32, cold_t_32, reset_t_32, model_sel_32, mem_32, mono_32, blitter_32, stereo_32, wp_32, borders_32, padmode_32} = cfg_s;
+assign {nextdisk_t_32, fastfdc_32, cubase_32, linkmode_32, stepad_t_32, mouse_spd_32, cold_t_32, reset_t_32, model_sel_32, mem_32, mono_32, blitter_32, stereo_32, wp_32, borders_32, padmode_32} = cfg_s;
 wire       linkmidi_32  = linkmode_32 == 2'd1;
 wire       linkser_32   = linkmode_32 == 2'd2;
 wire [1:0] model_32     = model_sel_32[1:0];
@@ -686,6 +688,10 @@ end
 
 wire        load_cart;
 wire [11:0] load_pct;
+wire        md_active, md_swap_pulse;
+wire  [4:0] md_count;
+wire  [3:0] md_idx;
+wire        md_next_req, md_prev_req;
 
 st_media media (
 	.clk_74a                    ( clk_74a ),
@@ -740,7 +746,14 @@ st_media media (
 	.hd_ack                     ( hd_ack ),
 	.hd_din                     ( hd_din ),
 	.hd_size0                   ( hd_size0_74 ),
-	.hd_size1                   ( hd_size1_74 )
+	.hd_size1                   ( hd_size1_74 ),
+
+	.md_next_req                ( md_next_req ),
+	.md_prev_req                ( md_prev_req ),
+	.md_active                  ( md_active ),
+	.md_count                   ( md_count ),
+	.md_idx                     ( md_idx ),
+	.md_swap_pulse              ( md_swap_pulse )
 );
 
 /* ------------------------------------------------------------------------------ */
@@ -828,29 +841,51 @@ osk_ctrl osk_ctrl (
 
 // Pad mode: the menu setting is the starting mode; Start cycles mouse -> joystick -> keys.
 localparam PM_JOY = 2'd0, PM_MOUSE = 2'd1, PM_KEYS = 2'd2;
-reg [1:0] pad_mode = PM_MOUSE;
-reg [1:0] padmode_d = PM_MOUSE;
+reg [1:0] pad_mode = PM_JOY;
+reg [1:0] padmode_d = PM_JOY;
 always @(posedge clk_32) begin
 	padmode_d <= padmode_32;
-	if (padmode_32 != padmode_d) pad_mode <= (padmode_32 == 2'd3) ? PM_MOUSE : padmode_32;
+	if (padmode_32 != padmode_d) pad_mode <= (padmode_32 == 2'd3) ? PM_JOY : padmode_32;
 	else if (osk_mouse_toggle)
 		pad_mode <= pad_mode == PM_MOUSE ? PM_JOY : pad_mode == PM_JOY ? PM_KEYS : PM_MOUSE;
 end
 wire pad_mouse_mode = pad_mode == PM_MOUSE && !osk_visible;
 wire pad_keys_mode  = pad_mode == PM_KEYS  && !osk_visible;
 
-// show MOUSE / JOYSTICK / KEYS for ~2 s whenever the mode changes
+// Multi-disk shortcut: hold L + R and press Right (next disk) or Left (prev disk),
+// or trigger "Next Disk" in Core Settings.
+reg        nextdisk_d = 1'b0;
+reg        md_r_d = 1'b0, md_l_d = 1'b0;
+wire       md_combo_hold = !osk_visible && cont1_key_s[8] && cont1_key_s[9];
+wire       md_r_edge = md_combo_hold && cont1_key_s[3] && !md_r_d;
+wire       md_l_edge = md_combo_hold && cont1_key_s[2] && !md_l_d;
+always @(posedge clk_32) begin
+	nextdisk_d <= nextdisk_t_32;
+	md_r_d     <= md_combo_hold && cont1_key_s[3];
+	md_l_d     <= md_combo_hold && cont1_key_s[2];
+end
+assign md_next_req = md_r_edge || (nextdisk_t_32 != nextdisk_d);
+assign md_prev_req = md_l_edge;
+
+// show MOUSE / JOYSTICK / KEYS or DISK X/Y for ~2 s whenever the mode or disk changes
 reg [25:0] badge_timer = 26'd0;
-reg  [1:0] mode_d = PM_MOUSE;
+reg  [1:0] mode_d = PM_JOY;
+reg        badge_is_disk = 1'b0;
 always @(posedge clk_32) begin
 	mode_d <= pad_mode;
-	if (pad_mode != mode_d) badge_timer <= 26'd64_000_000;
-	else if (badge_timer != 0) badge_timer <= badge_timer - 26'd1;
+	if (md_swap_pulse) begin
+		badge_is_disk <= 1'b1;
+		badge_timer   <= 26'd64_000_000;
+	end else if (pad_mode != mode_d) begin
+		badge_is_disk <= 1'b0;
+		badge_timer   <= 26'd64_000_000;
+	end else if (badge_timer != 0)
+		badge_timer <= badge_timer - 26'd1;
 end
 
-// pad 1 drives the ST joystick port only in joystick mode;
+// pad 1 drives the ST joystick port only in joystick mode (masked during L+R disk-swap combo);
 // pad 2 drives the mouse port (port 0), which the IKBD shares with the mouse.
-wire [15:0] joy1 = (pad_mode == PM_JOY && !osk_visible) ? pad2joy(cont1_key_s) : 16'd0;
+wire [15:0] joy1 = (pad_mode == PM_JOY && !osk_visible && !md_combo_hold) ? pad2joy(cont1_key_s) : 16'd0;
 wire [15:0] joy0 = pad2joy(cont2_key_s);
 
 // keys typed by pad 1 (HID usages). Keys mode: every button is a key; otherwise
@@ -1203,7 +1238,9 @@ osk_overlay osk_overlay (
 	.cur_col    ( osk_col ),
 	.mods       ( osk_mods ),
 	.badge      ( badge_timer != 0 ),
-	.badge_mode ( pad_mode ),
+	.badge_mode ( badge_is_disk ? 2'd3 : pad_mode ),
+	.badge_disk ( md_idx ),
+	.badge_total( md_count ),
 	.loading    ( ~tos_done ),
 	.disk       ( disk_busy ),
 	.disk_id    ( disk_id ),

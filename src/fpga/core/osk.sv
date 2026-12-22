@@ -106,8 +106,10 @@ module osk_overlay #(
 	input  wire  [2:0] cur_row,
 	input  wire  [3:0] cur_col,
 	input  wire  [2:0] mods,
-	input  wire        badge,        // show the pad-mode label
-	input  wire  [1:0] badge_mode,   // 0 JOYSTICK, 1 MOUSE, 2 KEYS
+	input  wire        badge,        // show the pad-mode or disk-swap label
+	input  wire  [1:0] badge_mode,   // 0 JOYSTICK, 1 MOUSE, 2 KEYS, 3 DISK X/Y
+	input  wire  [3:0] badge_disk,   // 0-based current disk (displayed 1..16)
+	input  wire  [4:0] badge_total,  // total disks (2..16)
 	input  wire        disk,         // drive light: show the disk badge
 	input  wire  [1:0] disk_id,      // 0 floppy A, 1 floppy B, 2 hard disk
 	input  wire        loading,      // ST held in reset until TOS / cartridge are loaded
@@ -170,14 +172,30 @@ wire [7:0]  cell_usage = osk_usage(row, col);
 wire        latched = (cell_usage == 8'hE0 && mods[0]) || ((cell_usage == 8'hE1 || cell_usage == 8'hE5) && mods[1]) ||
                       (cell_usage == 8'hE2 && mods[2]);
 
-// pad-mode label, top left: 8 characters at x 8-71, y 4-11 (keyboard is at the bottom)
+// pad-mode / multi-disk label, top left: 8 characters at x 8-71, y 4-11 (keyboard is at the bottom)
 wire [9:0]  bx = px - 10'd8;
 wire [9:0]  by = py - 10'd4;
 wire        in_badge = badge && in_de && (bx < 10'd64) && (by < 10'd8);
-function automatic [6:0] badge_char(input [1:0] mode, input [2:0] pos);
+function automatic [6:0] badge_char(input [1:0] mode, input [3:0] dcur, input [4:0] dtot, input [2:0] pos);
 	reg [63:0] s;
-	s = mode == 2'd1 ? " MOUSE  " : mode == 2'd2 ? "  KEYS  " : "JOYSTICK";
-	badge_char = s[(7 - pos) * 8 +: 7];
+	reg [4:0] d1;
+	d1 = {1'b0, dcur} + 5'd1;
+	if (mode == 2'd3) begin
+		// "DISK 2/6" (or "DK 10/12" when >= 10)
+		case (pos)
+			3'd0: badge_char = 7'd68; // D
+			3'd1: badge_char = (d1 >= 5'd10 || dtot >= 5'd10) ? 7'd75 : 7'd73; // K / I
+			3'd2: badge_char = (d1 >= 5'd10 || dtot >= 5'd10) ? 7'd32 : 7'd83; // ' ' / S
+			3'd3: badge_char = (d1 >= 5'd10) ? 7'd49 : (dtot >= 5'd10 ? 7'd32 : 7'd75); // '1'/' '/K
+			3'd4: badge_char = (d1 >= 5'd10 || dtot >= 5'd10) ? (7'd48 + {3'd0, d1 >= 5'd10 ? d1[3:0] - 4'd10 : d1[3:0]}) : 7'd32;
+			3'd5: badge_char = (d1 >= 5'd10 || dtot >= 5'd10) ? 7'd47 : (7'd48 + {3'd0, d1[3:0]}); // '/' or digit
+			3'd6: badge_char = (d1 >= 5'd10 || dtot >= 5'd10) ? (dtot >= 5'd10 ? 7'd49 : (7'd48 + {3'd0, dtot[3:0]})) : 7'd47;
+			3'd7: badge_char = (dtot >= 5'd10) ? (7'd48 + {3'd0, dtot[3:0] - 4'd10}) : (d1 >= 5'd10 ? 7'd32 : (7'd48 + {3'd0, dtot[3:0]}));
+		endcase
+	end else begin
+		s = mode == 2'd1 ? " MOUSE  " : mode == 2'd2 ? "  KEYS  " : "JOYSTICK";
+		badge_char = s[(7 - pos) * 8 +: 7];
+	end
 endfunction
 
 // disk badge, top right: 8 characters ending 8 pixels from the right edge
@@ -217,7 +235,7 @@ reg         de_s1, skip_s1, hs_s1, vs_s1;
 
 always @(posedge clk) begin
 	glyph      <= load_text ? font[{load_char(load_cart, load_pct, lx[7:4]), ly[3:1]}] :
-	              in_badge  ? font[{badge_char(badge_mode, bx[5:3]), by[2:0]}] :
+	              in_badge  ? font[{badge_char(badge_mode, badge_disk, badge_total, bx[5:3]), by[2:0]}] :
 	              in_disk   ? font[{disk_char(disk_id, dx[5:3]), by[2:0]}]
 	                        : font[{osk_char(row, col, tx[4:3]), ty[2:0]}];
 	bit_s1     <= load_text ? lx[3:1] : in_badge ? bx[2:0] : in_disk ? dx[2:0] : tx[2:0];

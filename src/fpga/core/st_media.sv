@@ -13,7 +13,9 @@
 
 `default_nettype none
 
-module st_media (
+module st_media #(
+	parameter [21:0] EJECT_CYCLES = 22'd3_200_000   // ~100 ms at 32 MHz between eject and insert
+) (
 	input  wire        clk_74a,
 	input  wire        clk_32,
 
@@ -72,7 +74,15 @@ module st_media (
 	output reg         hd_ack,
 	input  wire  [7:0] hd_din,
 	output reg  [31:0] hd_size0,       // bytes, 0 = no image (clk_74a, quasi-static)
-	output reg  [31:0] hd_size1
+	output reg  [31:0] hd_size1,
+
+	// Multi-disk container (POCKETMD) controls (clk_32)
+	input  wire        md_next_req,    // pulse: switch Floppy A to next disk
+	input  wire        md_prev_req,    // pulse: switch Floppy A to previous disk
+	output reg         md_active,      // 1 = Floppy A holds a POCKETMD multi-disk container
+	output reg   [4:0] md_count,       // number of disks (1..16)
+	output reg   [3:0] md_idx,         // current Floppy A disk index (0..15)
+	output reg         md_swap_pulse   // 1-cycle pulse when disk switches (for OSD badge)
 );
 
 // Slot ids, kept in sync with data.json
@@ -280,7 +290,10 @@ localparam [4:0]
 	S_FD_WR_WAIT = 5'd12,
 	S_FD_END     = 5'd13,
 	S_CLEAR      = 5'd14,
-	S_WARM       = 5'd15;
+	S_WARM       = 5'd15,
+	S_MD_WAIT    = 5'd16,
+	S_MD_PARSE   = 5'd17,
+	S_MD_EJECT   = 5'd18;
 
 reg  [4:0] state;
 reg  [5:0] tos_chunk;            // 16 KB chunks
@@ -298,6 +311,22 @@ reg  [1:0] mount_seen;
 reg  [1:0] mount_pending;
 reg  [3:0] mount_cnt;
 reg        mount_drive;
+
+// Multi-disk (POCKETMD) state in clk_32
+reg [31:0] md_off [0:15];
+reg [31:0] md_sz  [0:15];
+reg [31:0] md_base_a;
+reg [31:0] md_base_b;
+reg        md_auto_b;
+reg        md_mount_b_pend;
+reg  [3:0] md_b_idx;
+reg        md_magic_ok;
+reg  [7:0] md_num;
+reg [31:0] md_tmp;
+reg [21:0] eject_cnt;
+reg        md_next_pend;
+reg        md_prev_pend;
+wire [3:0] md_ent_idx = 4'(byte_idx[7:3] - 5'd2);
 
 // FPGA power-up values; the request/ack toggles must start equal
 initial begin
@@ -325,6 +354,17 @@ initial begin
 	data_download = 1'b0;
 	tos_done = 1'b0;
 	loading_cart = 1'b0;
+	md_active = 1'b0;
+	md_count = 5'd1;
+	md_idx = 4'd0;
+	md_swap_pulse = 1'b0;
+	md_base_a = 32'd0;
+	md_base_b = 32'd0;
+	md_auto_b = 1'b0;
+	md_mount_b_pend = 1'b0;
+	md_b_idx = 4'd0;
+	md_next_pend = 1'b0;
+	md_prev_pend = 1'b0;
 end
 
 assign load_cart = loading_cart;
@@ -367,10 +407,13 @@ always @(posedge clk_32) begin
 	pct_reset <= 1'b0;
 	pct_add <= 1'b0;
 	pct_full <= 1'b0;
+	md_swap_pulse <= 1'b0;
 
 	if (mount_s0[2] != mount_seen[0]) begin mount_seen[0] <= mount_s0[2]; mount_pending[0] <= 1'b1; end
 	if (mount_s1[2] != mount_seen[1]) begin mount_seen[1] <= mount_s1[2]; mount_pending[1] <= 1'b1; end
 	if (tos_s[2] != tos_seen) begin tos_seen <= tos_s[2]; tos_pending <= 1'b1; end
+	if (md_next_req && md_active) md_next_pend <= 1'b1;
+	if (md_prev_req && md_active) md_prev_pend <= 1'b1;
 	// while TOS is loading the ST is in reset anyway: a restart then would just load twice
 	if (cold_req && tos_done) tos_pending <= 1'b1;
 	if (warm_req && tos_done) warm_pending <= 1'b1;
@@ -521,17 +564,66 @@ always @(posedge clk_32) begin
 			word_idx <= 13'd0;
 			pace <= 6'd0;
 			state <= S_WARM;
-		end else if (mount_pending[0] || mount_pending[1]) begin
-			mount_drive <= !mount_pending[0];
-			img_size <= mount_pending[0] ? size_a : size_b;
-			mount_cnt <= 4'd0;
-			state <= S_MOUNT;
+		end else if (mount_pending[0] && !req_busy) begin
+			mount_pending[0] <= 1'b0;
+			md_next_pend <= 1'b0;
+			md_prev_pend <= 1'b0;
+			if (size_a > 32'd512) begin
+				// Probe first 512 bytes for POCKETMD multi-disk container header
+				req_write      <= 1'b0;
+				req_slot       <= SLOT_FDD_A;
+				req_offset     <= 32'd0;
+				req_length     <= 32'd512;
+				req_bridgeaddr <= RBUF_ADDR;
+				req_t          <= ~req_t;
+				state          <= S_MD_WAIT;
+			end else begin
+				md_active   <= 1'b0;
+				md_count    <= 5'd1;
+				md_idx      <= 4'd0;
+				md_base_a   <= 32'd0;
+				md_auto_b   <= 1'b0;
+				mount_drive <= 1'b0;
+				img_size    <= size_a;
+				mount_cnt   <= 4'd0;
+				state       <= S_MOUNT;
+			end
+		end else if (mount_pending[1]) begin
+			mount_pending[1] <= 1'b0;
+			if (size_b != 32'd0) begin
+				md_auto_b   <= 1'b0;   // manual Floppy B overrides auto-mounted Disk 2
+				md_base_b   <= 32'd0;
+			end
+			mount_drive <= 1'b1;
+			img_size    <= size_b;
+			mount_cnt   <= 4'd0;
+			state       <= S_MOUNT;
+		end else if (md_mount_b_pend) begin
+			md_mount_b_pend <= 1'b0;
+			mount_drive <= 1'b1;
+			md_base_b   <= md_off[md_b_idx];
+			img_size    <= md_sz[md_b_idx];
+			mount_cnt   <= 4'd0;
+			state       <= S_MOUNT;
+		end else if ((md_next_pend || md_prev_pend) && md_active && md_count > 5'd1) begin
+			if (md_next_pend) begin
+				md_idx <= ({1'b0, md_idx} + 5'd1 >= md_count) ? 4'd0 : (md_idx + 4'd1);
+				md_next_pend <= 1'b0;
+			end else begin
+				md_idx <= (md_idx == 4'd0) ? (md_count[3:0] - 4'd1) : (md_idx - 4'd1);
+				md_prev_pend <= 1'b0;
+			end
+			md_swap_pulse <= 1'b1;
+			// Eject Floppy A first so TOS/game sees disk-change, then insert new disk
+			img_size <= 32'd0;
+			eject_cnt <= 22'd0;
+			state <= S_MD_EJECT;
 		end else if (|sd_rd && !req_busy) begin
 			sd_ack <= 1'b1;
 			hd_cur <= 1'b0;
 			req_write      <= 1'b0;
-			req_slot       <= sd_rd[1] ? SLOT_FDD_B : SLOT_FDD_A;
-			req_offset     <= {sd_lba[22:0], 9'd0};
+			req_slot       <= (sd_rd[1] && !md_auto_b) ? SLOT_FDD_B : SLOT_FDD_A;
+			req_offset     <= (sd_rd[1] ? (md_auto_b ? md_base_b : 32'd0) : md_base_a) + {sd_lba[22:0], 9'd0};
 			req_length     <= 32'd512;
 			req_bridgeaddr <= RBUF_ADDR;
 			req_t          <= ~req_t;
@@ -539,8 +631,8 @@ always @(posedge clk_32) begin
 		end else if (|sd_wr && !req_busy) begin
 			sd_ack <= 1'b1;
 			hd_cur <= 1'b0;
-			req_slot   <= sd_wr[1] ? SLOT_FDD_B : SLOT_FDD_A;
-			req_offset <= {sd_lba[22:0], 9'd0};
+			req_slot   <= (sd_wr[1] && !md_auto_b) ? SLOT_FDD_B : SLOT_FDD_A;
+			req_offset <= (sd_wr[1] ? (md_auto_b ? md_base_b : 32'd0) : md_base_a) + {sd_lba[22:0], 9'd0};
 			byte_idx <= 9'd0;
 			phase <= 2'd0;
 			state <= S_FD_WR_DATA;
@@ -570,8 +662,97 @@ always @(posedge clk_32) begin
 		if (mount_cnt == 4'd1) img_mounted[mount_drive] <= 1'b1;
 		if (mount_cnt == 4'd8) begin
 			img_mounted <= 2'b00;
-			mount_pending[mount_drive] <= 1'b0;
 			state <= S_IDLE;
+		end
+	end
+
+	S_MD_WAIT: if (!req_busy) begin
+		byte_idx    <= 9'd0;
+		phase       <= 2'd0;
+		md_magic_ok <= 1'b1;
+		md_num      <= 8'd0;
+		md_tmp      <= 32'd0;
+		state       <= S_MD_PARSE;
+	end
+
+	// Parse POCKETMD header (bytes 0..143) from rbuf:
+	// [0..7]="POCKETMD", [8]=num_disks (2..16), [16+8*k..+3]=offset LE, [+4..+7]=size LE
+	S_MD_PARSE: begin
+		phase <= phase + 2'd1;
+		if (phase == 2'd0) rbuf_raddr <= {5'd0, byte_idx};
+		if (phase == 2'd2) begin
+			phase <= 2'd0;
+			case (byte_idx)
+				9'd0: if (rbuf_q != 8'h50) md_magic_ok <= 1'b0; // 'P'
+				9'd1: if (rbuf_q != 8'h4F) md_magic_ok <= 1'b0; // 'O'
+				9'd2: if (rbuf_q != 8'h43) md_magic_ok <= 1'b0; // 'C'
+				9'd3: if (rbuf_q != 8'h4B) md_magic_ok <= 1'b0; // 'K'
+				9'd4: if (rbuf_q != 8'h45) md_magic_ok <= 1'b0; // 'E'
+				9'd5: if (rbuf_q != 8'h54) md_magic_ok <= 1'b0; // 'T'
+				9'd6: if (rbuf_q != 8'h4D) md_magic_ok <= 1'b0; // 'M'
+				9'd7: if (rbuf_q != 8'h44) md_magic_ok <= 1'b0; // 'D'
+				9'd8: md_num <= rbuf_q;
+				default: if (byte_idx >= 9'd16 && byte_idx < 9'd144) begin
+					case (byte_idx[1:0])
+						2'd0: md_tmp[7:0]   <= rbuf_q;
+						2'd1: md_tmp[15:8]  <= rbuf_q;
+						2'd2: md_tmp[23:16] <= rbuf_q;
+						2'd3: begin
+							if (!byte_idx[2]) md_off[md_ent_idx] <= {rbuf_q, md_tmp[23:0]};
+							else              md_sz[md_ent_idx]  <= {rbuf_q, md_tmp[23:0]};
+						end
+					endcase
+				end
+			endcase
+			if (byte_idx == 9'd143) begin
+				if (md_magic_ok && md_num >= 8'd2 && md_num <= 8'd16) begin
+					md_active   <= 1'b1;
+					md_count    <= md_num[4:0];
+					md_idx      <= 4'd0;
+					md_base_a   <= md_off[0];
+					img_size    <= md_sz[0];
+					mount_drive <= 1'b0;
+					mount_cnt   <= 4'd0;
+					// Auto-mount Disk 2 in Floppy B when Floppy B is empty
+					if (size_b == 32'd0) begin
+						md_auto_b       <= 1'b1;
+						md_b_idx        <= 4'd1;
+						md_mount_b_pend <= 1'b1;
+					end else begin
+						md_auto_b       <= 1'b0;
+					end
+					state <= S_MOUNT;
+				end else begin
+					md_active   <= 1'b0;
+					md_count    <= 5'd1;
+					md_idx      <= 4'd0;
+					md_base_a   <= 32'd0;
+					md_auto_b   <= 1'b0;
+					img_size    <= size_a;
+					mount_drive <= 1'b0;
+					mount_cnt   <= 4'd0;
+					state       <= S_MOUNT;
+				end
+			end else begin
+				byte_idx <= byte_idx + 9'd1;
+			end
+		end
+	end
+
+	S_MD_EJECT: begin
+		eject_cnt <= eject_cnt + 22'd1;
+		if (eject_cnt == 22'd1) img_mounted[0] <= 1'b1;
+		if (eject_cnt == 22'd8) img_mounted <= 2'b00;
+		if (eject_cnt == EJECT_CYCLES) begin
+			md_base_a   <= md_off[md_idx];
+			img_size    <= md_sz[md_idx];
+			mount_drive <= 1'b0;
+			mount_cnt   <= 4'd0;
+			if (md_auto_b) begin
+				md_b_idx        <= ({1'b0, md_idx} + 5'd1 >= md_count) ? 4'd0 : (md_idx + 4'd1);
+				md_mount_b_pend <= 1'b1;
+			end
+			state <= S_MOUNT;
 		end
 	end
 
