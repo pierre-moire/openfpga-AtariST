@@ -20,7 +20,7 @@
       {
         "name": "Floppy A",
         "id": 1,
-        "required": false,
+        "required": true,
         "parameters": "0x001",
         "deferload": true,
         "extensions": [

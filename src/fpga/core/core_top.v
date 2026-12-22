@@ -523,6 +523,7 @@ reg  [1:0] cfg_mouse_spd = 2'd1; // 0 slow, 1 normal, 2 fast (D-pad mouse)
 reg        cfg_stepad_t = 1'b0;  // toggles on "STE Joypad Ports"
 reg  [1:0] cfg_linkmode = 2'd0;  // link port: 0 off, 1 MIDI, 2 serial (RS-232 at 3.3 V)
 reg        cfg_cubase   = 1'b0;  // Cubase 2/3 dongle on the cartridge port
+reg        cfg_fastfdc  = 1'b1;  // fast floppy (on by default)
 
 always @(posedge clk_74a) begin
 	if (bridge_wr && bridge_addr[31:8] == 24'h800000) begin
@@ -540,11 +541,12 @@ always @(posedge clk_74a) begin
 		8'h34: cfg_stepad_t  <= ~cfg_stepad_t;
 		8'h38: cfg_linkmode  <= bridge_wr_data[1:0];
 		8'h3C: cfg_cubase    <= bridge_wr_data[0];
+		8'h40: cfg_fastfdc   <= bridge_wr_data[0];
 		8'h28: cfg_cold_t   <= ~cfg_cold_t;
 		8'h2C: begin   // Reset All Settings: defaults, then a cold restart
 			cfg_model <= 3'd0; cfg_mem <= 3'd1; cfg_mono <= 1'b0; cfg_blitter <= 1'b0;
 			cfg_stereo <= 1'b0; cfg_wp <= 2'b11; cfg_borders <= 1'b1; cfg_padmode <= 2'd1;
-			cfg_mouse_spd <= 2'd1; cfg_linkmode <= 2'd0; cfg_cubase <= 1'b0; cfg_cold_t <= ~cfg_cold_t;
+			cfg_mouse_spd <= 2'd1; cfg_linkmode <= 2'd0; cfg_cubase <= 1'b0; cfg_fastfdc <= 1'b1; cfg_cold_t <= ~cfg_cold_t;
 		end
 		default: ;
 		endcase
@@ -561,21 +563,22 @@ always @(posedge clk_74a) begin
 	8'h30: cfg_bridge_rd_data <= cfg_mouse_spd;
 	8'h38: cfg_bridge_rd_data <= cfg_linkmode;
 	8'h3C: cfg_bridge_rd_data <= cfg_cubase;
+	8'h40: cfg_bridge_rd_data <= cfg_fastfdc;
 	default: cfg_bridge_rd_data <= 0;
 	endcase
 end
 
 // quasi-static settings, synchronised as a bundle; unpacked by the mirror-image
 // concatenation below, so keep the two lists identical
-wire       cubase_32, stepad_t_32, cold_t_32, reset_t_32, mono_32, blitter_32, stereo_32, borders_32;
+wire       fastfdc_32, cubase_32, stepad_t_32, cold_t_32, reset_t_32, mono_32, blitter_32, stereo_32, borders_32;
 wire [1:0] linkmode_32, mouse_spd_32, wp_32, padmode_32;
 wire [2:0] model_sel_32, mem_32;
-localparam CFG_W = 22;
+localparam CFG_W = 23;
 wire [CFG_W-1:0] cfg_s;
 synch_3 #(.WIDTH(CFG_W)) s_cfg(
-	{cfg_cubase, cfg_linkmode, cfg_stepad_t, cfg_mouse_spd, cfg_cold_t, cfg_reset_t, cfg_model, cfg_mem, cfg_mono, cfg_blitter, cfg_stereo, cfg_wp, cfg_borders, cfg_padmode},
+	{cfg_fastfdc, cfg_cubase, cfg_linkmode, cfg_stepad_t, cfg_mouse_spd, cfg_cold_t, cfg_reset_t, cfg_model, cfg_mem, cfg_mono, cfg_blitter, cfg_stereo, cfg_wp, cfg_borders, cfg_padmode},
 	cfg_s, clk_32);
-assign {cubase_32, linkmode_32, stepad_t_32, mouse_spd_32, cold_t_32, reset_t_32, model_sel_32, mem_32, mono_32, blitter_32, stereo_32, wp_32, borders_32, padmode_32} = cfg_s;
+assign {fastfdc_32, cubase_32, linkmode_32, stepad_t_32, mouse_spd_32, cold_t_32, reset_t_32, model_sel_32, mem_32, mono_32, blitter_32, stereo_32, wp_32, borders_32, padmode_32} = cfg_s;
 wire       linkmidi_32  = linkmode_32 == 2'd1;
 wire       linkser_32   = linkmode_32 == 2'd2;
 wire [1:0] model_32     = model_sel_32[1:0];
@@ -614,7 +617,7 @@ end
 wire st_reset = ~reset_n_s | ~tos_done | (reset_hold != 0) | warm_busy;
 
 wire [31:0] system_ctrl = {
-	1'b0,               // 31
+	fastfdc_32,         // 31 fast floppy (Pocket addition, read by the FDC)
 	cubase_32,          // 30 cubase dongle
 	1'b0,               // 29 blend
 	1'b0,               // 28 viking
